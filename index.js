@@ -2,7 +2,7 @@
 //
 // The libraw RAW decode is colorimetrically close to the camera but lacks the
 // manufacturer's "look" (the camera-specific tone curve + hue-dependent
-// rendering) that the embedded JPG preview — and Lightroom — apply. This
+// rendering) that the embedded JPG preview applies. This
 // extension auto-derives that look per photo: it compares the photo's own
 // embedded camera JPG to the live RAW render and fits a 3D colour LUT that maps
 // one to the other.
@@ -40,6 +40,24 @@ const FIT_MAX_EDGE = 192; // downsample both images to this max edge before fitt
 const FIT_LAMBDA = 2.0; // identity-prior strength (nodes with < ~2 samples lean identity)
 const FIT_CLIP_LO = 0.012; // reject near-clipped input pixels (ambiguous mapping)
 const FIT_CLIP_HI = 0.988;
+const FIT_RESIDUAL_FLOOR = 0.02; // the smallest residual taken for a mismatched pair
+const FIT_RESIDUAL_SPREAD = 3; // a residual this many medians out halves a sample's weight
+const FIT_GATE_FLOOR = 0.1; // pairs this close to the frame's tone curve, in luma, keep full weight
+const FIT_GATE_SPREAD = 6; // ...or this many robust deviations, when the curve fits loosely
+const FIT_GATE_ITERATIONS = 8;
+// Lining the JPG up with the render: per level, the step in scale, in the
+// radial term and in shift (pixels), each level finer than the last.
+const ALIGN_LEVELS = [[0.04, 0.08, 2], [0.02, 0.04, 1], [0.01, 0.02, 0.5], [0.005, 0.01, 0.25]];
+const ALIGN_MAX_MOVES = 12; // steps taken per level at most
+const ALIGN_SCALE = [0.7, 1.4];
+const ALIGN_RADIAL = [-0.3, 0.8]; // below -1/3 the warp folds back on itself before the corners
+const ALIGN_SHIFT = 0.125; // of the frame's width or height
+const ALIGN_MIN_OVERLAP = 0.5; // a warp must keep this much of the render inside the JPG
+const ALIGN_STEP = 2; // the search judges every other pixel along each axis
+
+// How long a frame waits on a fit still running: under the 30 s Safelight
+// gives a stage texture before it warns.
+const PROVIDE_WAIT_MS = 20_000;
 
 // ---------------------------------------------------------------------------
 // GPU stage: a display-referred 3D-LUT lookup. `c` at the effects phase is
@@ -166,32 +184,50 @@ function smoothNodes(lut) {
   return out;
 }
 
-// Fit a 3D LUT mapping `before` (the RAW render, sRGB) -> `after` (the JPG, sRGB).
-// Each corresponding pixel pair is trilinearly splatted into the grid at its
-// input colour; an identity prior regularises unseen/under-sampled nodes so
-// colours absent from the image pass through untouched. Returns the full-strength
-// (intensity-independent) atlas — intensity is applied later by blending toward
-// identity, so the cached fit is reusable at any intensity.
-function fitAtlas(before, after) {
-  const nodes = N * N * N;
-  const sum = new Float32Array(nodes * 3);
-  const wsum = new Float32Array(nodes);
-  const n1 = N - 1;
+// The pixels a fit learns from: each one's RAW colour (`input`) and the JPG's
+// colour at the same position (`target`). Near-clipped RAW colours map
+// ambiguously and are left out, as are pixels the JPG doesn't reach
+// (transparent once it is lined up with the render).
+function fitSamples(before, after) {
+  const px = Math.min(before.width * before.height, after.width * after.height);
+  const input = new Float32Array(px * 3);
+  const target = new Float32Array(px * 3);
   const bd = before.data;
   const ad = after.data;
-  const px = Math.min(before.width * before.height, after.width * after.height);
-
+  let n = 0;
   for (let i = 0; i < px; i++) {
     const o = i * 4;
     const br = bd[o] / 255, bg = bd[o + 1] / 255, bb = bd[o + 2] / 255;
     if (br <= FIT_CLIP_LO || bg <= FIT_CLIP_LO || bb <= FIT_CLIP_LO ||
         br >= FIT_CLIP_HI || bg >= FIT_CLIP_HI || bb >= FIT_CLIP_HI) continue;
-    const ar = ad[o] / 255, ag = ad[o + 1] / 255, ab = ad[o + 2] / 255;
+    if (ad[o + 3] === 0) continue;
+    input[n * 3] = br;
+    input[n * 3 + 1] = bg;
+    input[n * 3 + 2] = bb;
+    target[n * 3] = ad[o] / 255;
+    target[n * 3 + 1] = ad[o + 1] / 255;
+    target[n * 3 + 2] = ad[o + 2] / 255;
+    n++;
+  }
+  return { n, input, target };
+}
 
-    const fr = br * n1, fg = bg * n1, fb = bb * n1;
+// Each sample trilinearly splatted into the grid at its input colour, under an
+// identity prior that leaves the nodes few samples reach close to identity, so
+// colours absent from the image pass through untouched. Every sample weighs 1
+// without `weight`.
+function solveNodes(samples, weight) {
+  const nodes = N * N * N;
+  const sum = new Float32Array(nodes * 3);
+  const wsum = new Float32Array(nodes);
+  const n1 = N - 1;
+  const { input, target } = samples;
+  for (let i = 0; i < samples.n; i++) {
+    const ws = weight ? weight[i] : 1;
+    if (ws <= 0) continue;
+    const fr = input[i * 3] * n1, fg = input[i * 3 + 1] * n1, fb = input[i * 3 + 2] * n1;
     const r0 = Math.floor(fr), g0 = Math.floor(fg), b0 = Math.floor(fb);
     const dr = fr - r0, dg = fg - g0, db = fb - b0;
-
     for (let kb = 0; kb < 2; kb++) {
       const bi = Math.min(b0 + kb, n1);
       const wb = kb ? db : 1 - db;
@@ -200,19 +236,17 @@ function fitAtlas(before, after) {
         const wg = kg ? dg : 1 - dg;
         for (let kr = 0; kr < 2; kr++) {
           const ri = Math.min(r0 + kr, n1);
-          const w = (kr ? dr : 1 - dr) * wg * wb;
+          const w = (kr ? dr : 1 - dr) * wg * wb * ws;
           if (w <= 0) continue;
           const idx = nodeIndex(ri, gi, bi);
-          sum[idx * 3] += ar * w;
-          sum[idx * 3 + 1] += ag * w;
-          sum[idx * 3 + 2] += ab * w;
+          sum[idx * 3] += target[i * 3] * w;
+          sum[idx * 3 + 1] += target[i * 3 + 1] * w;
+          sum[idx * 3 + 2] += target[i * 3 + 2] * w;
           wsum[idx] += w;
         }
       }
     }
   }
-
-  // Regularise toward identity, then smooth.
   const lut = new Float32Array(nodes * 3);
   for (let b = 0; b < N; b++) {
     for (let g = 0; g < N; g++) {
@@ -225,19 +259,313 @@ function fitAtlas(before, after) {
       }
     }
   }
-  const sm = smoothNodes(lut);
+  return lut;
+}
 
-  // Bake to the tiled atlas.
+function lookupNodes(lut, r, g, b, out) {
+  const n1 = N - 1;
+  const fr = r * n1, fg = g * n1, fb = b * n1;
+  const r0 = Math.min(Math.floor(fr), n1 - 1), g0 = Math.min(Math.floor(fg), n1 - 1), b0 = Math.min(Math.floor(fb), n1 - 1);
+  const dr = fr - r0, dg = fg - g0, db = fb - b0;
+  out[0] = out[1] = out[2] = 0;
+  for (let kb = 0; kb < 2; kb++) {
+    for (let kg = 0; kg < 2; kg++) {
+      for (let kr = 0; kr < 2; kr++) {
+        const w = (kr ? dr : 1 - dr) * (kg ? dg : 1 - dg) * (kb ? db : 1 - db);
+        const idx = nodeIndex(r0 + kr, g0 + kg, b0 + kb) * 3;
+        out[0] += lut[idx] * w;
+        out[1] += lut[idx + 1] * w;
+        out[2] += lut[idx + 2] * w;
+      }
+    }
+  }
+}
+
+// A camera JPG is often framed a little differently from the RAW render
+// (in-camera lens correction moves its corners a few pixels), so pixels beside
+// a hard edge pair one side of it with the other. Samples the first fit can't
+// explain weigh less in the second: a Cauchy weight on
+// the residual, scaled by the residuals' median so a strong look isn't taken
+// for misalignment.
+function robustWeights(samples, lut) {
+  const res = new Float32Array(samples.n);
+  const p = new Float32Array(3);
+  for (let i = 0; i < samples.n; i++) {
+    lookupNodes(lut, samples.input[i * 3], samples.input[i * 3 + 1], samples.input[i * 3 + 2], p);
+    res[i] = Math.max(
+      Math.abs(p[0] - samples.target[i * 3]),
+      Math.abs(p[1] - samples.target[i * 3 + 1]),
+      Math.abs(p[2] - samples.target[i * 3 + 2]),
+    );
+  }
+  const median = samples.n > 0 ? res.slice().sort()[samples.n >> 1] : 0;
+  const scale = Math.max(FIT_RESIDUAL_FLOOR, FIT_RESIDUAL_SPREAD * median);
+  const weight = new Float32Array(samples.n);
+  for (let i = 0; i < samples.n; i++) {
+    const q = res[i] / scale;
+    weight[i] = 1 / (1 + q * q);
+  }
+  return weight;
+}
+
+function lumaOf(rgb, i) {
+  return 0.2126 * rgb[i * 3] + 0.7152 * rgb[i * 3 + 1] + 0.0722 * rgb[i * 3 + 2];
+}
+
+// Least squares for the cubic through (x, y) under weights w; null when the
+// samples can't fix four coefficients.
+function fitCubic(x, y, w) {
+  const m = new Float64Array(20); // 4 x 5 augmented normal equations
+  for (let i = 0; i < x.length; i++) {
+    if (w[i] <= 0) continue;
+    const f = [1, x[i], x[i] * x[i], x[i] * x[i] * x[i]];
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) m[r * 5 + c] += w[i] * f[r] * f[c];
+      m[r * 5 + 4] += w[i] * f[r] * y[i];
+    }
+  }
+  for (let col = 0; col < 4; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < 4; r++) if (Math.abs(m[r * 5 + col]) > Math.abs(m[pivot * 5 + col])) pivot = r;
+    if (Math.abs(m[pivot * 5 + col]) < 1e-9) return null;
+    for (let c = 0; c < 5; c++) {
+      const t = m[col * 5 + c];
+      m[col * 5 + c] = m[pivot * 5 + c];
+      m[pivot * 5 + c] = t;
+    }
+    for (let r = 0; r < 4; r++) {
+      if (r === col) continue;
+      const k = m[r * 5 + col] / m[col * 5 + col];
+      for (let c = col; c < 5; c++) m[r * 5 + c] -= k * m[col * 5 + c];
+    }
+  }
+  return [0, 1, 2, 3].map((r) => m[r * 5 + 4] / m[r * 5 + r]);
+}
+
+// A camera's look takes each brightness through one tone curve across the
+// frame. A pair far off that curve is the framing, not the look: a camera that
+// corrects distortion and vignetting in its JPG shows bright sky in corners the
+// RAW render leaves near-black, and no curve turns near-black into sky. Those
+// pairs are many among the darkest pixels, enough to outvote the photo's own
+// shadows in a node, so they are set aside before the LUT is solved, by their
+// distance from a cubic fitted to the whole frame's brightness, where they are
+// few. The curve starts from identity (the RAW render is close to the JPG) and
+// pairs within the gate keep full weight, so hue-dependent looks still count.
+function toneGateWeights(samples) {
+  const n = samples.n;
+  const x = new Float64Array(n);
+  const y = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    x[i] = lumaOf(samples.input, i);
+    y[i] = lumaOf(samples.target, i);
+  }
+  const weight = new Float32Array(n).fill(1);
+  if (n === 0) return weight;
+  let curve = [0, 1, 0, 0];
+  const res = new Float64Array(n);
+  for (let iter = 0; iter < FIT_GATE_ITERATIONS; iter++) {
+    for (let i = 0; i < n; i++) {
+      const v = x[i];
+      res[i] = Math.abs(y[i] - (curve[0] + v * (curve[1] + v * (curve[2] + v * curve[3]))));
+    }
+    const sigma = 1.4826 * res.slice().sort()[n >> 1];
+    const gate = Math.max(FIT_GATE_FLOOR, FIT_GATE_SPREAD * sigma);
+    for (let i = 0; i < n; i++) {
+      const q = (res[i] - gate) / gate;
+      weight[i] = q <= 0 ? 1 : q >= 1 ? 0 : (1 - q) * (1 - q) * (1 + 2 * q);
+    }
+    const next = fitCubic(x, y, weight);
+    if (!next) break;
+    curve = next;
+  }
+  return weight;
+}
+
+// Each output channel never falls as its own input rises: a fall is a fit
+// artefact, and draws as hard posterized contours. Each line of nodes along a
+// channel's own axis is made non-decreasing by pooling adjacent violators (the
+// least-squares fix).
+function monotoneNodes(lut) {
+  const vals = new Float64Array(N);
+  const lens = new Int32Array(N);
+  const line = new Int32Array(N);
+  for (let c = 0; c < 3; c++) {
+    for (let u = 0; u < N; u++) {
+      for (let v = 0; v < N; v++) {
+        for (let t = 0; t < N; t++) {
+          line[t] = c === 0 ? nodeIndex(t, u, v) : c === 1 ? nodeIndex(u, t, v) : nodeIndex(u, v, t);
+        }
+        let blocks = 0;
+        for (let t = 0; t < N; t++) {
+          vals[blocks] = lut[line[t] * 3 + c];
+          lens[blocks] = 1;
+          blocks++;
+          while (blocks > 1 && vals[blocks - 2] > vals[blocks - 1]) {
+            const l = lens[blocks - 2] + lens[blocks - 1];
+            vals[blocks - 2] = (vals[blocks - 2] * lens[blocks - 2] + vals[blocks - 1] * lens[blocks - 1]) / l;
+            lens[blocks - 2] = l;
+            blocks--;
+          }
+        }
+        let t = 0;
+        for (let k = 0; k < blocks; k++) {
+          for (let j = 0; j < lens[k]; j++, t++) lut[line[t] * 3 + c] = vals[k];
+        }
+      }
+    }
+  }
+  return lut;
+}
+
+function lumaPlane(img) {
+  const n = img.width * img.height;
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const o = i * 4;
+    out[i] = (0.2126 * img.data[o] + 0.7152 * img.data[o + 1] + 0.0722 * img.data[o + 2]) / 255;
+  }
+  return out;
+}
+
+// Every `step`th pixel along each axis (`at`, its index in the frame), with
+// its offset from the frame's centre, in half-diagonals, and that offset's
+// square: what a radial warp scales.
+function radialGrid(w, h, step) {
+  const cols = Math.ceil(w / step), rows = Math.ceil(h / step);
+  const n = cols * rows;
+  const at = new Int32Array(n);
+  const dx = new Float32Array(n);
+  const dy = new Float32Array(n);
+  const r2 = new Float32Array(n);
+  const cx = (w - 1) / 2, cy = (h - 1) / 2, rn = Math.hypot(w / 2, h / 2);
+  let i = 0;
+  for (let y = 0; y < h; y += step) {
+    for (let x = 0; x < w; x += step, i++) {
+      at[i] = y * w + x;
+      dx[i] = (x - cx) / rn;
+      dy[i] = (y - cy) / rn;
+      r2[i] = dx[i] * dx[i] + dy[i] * dy[i];
+    }
+  }
+  return { w, h, n, cx, cy, rn, at, dx, dy, r2 };
+}
+
+// Where grid point `i` of the RAW render falls in the JPG under `warp`: scaled
+// by s (1 + k r^2) about the centre, then shifted. Null when it falls outside.
+function warpedPoint(grid, warp, i, out) {
+  const f = warp.s * (1 + warp.k * grid.r2[i]) * grid.rn;
+  const u = grid.cx + grid.dx[i] * f + warp.tx;
+  const v = grid.cy + grid.dy[i] * f + warp.ty;
+  if (!(u >= 0 && v >= 0 && u <= grid.w - 1 && v <= grid.h - 1)) return null;
+  out[0] = u;
+  out[1] = v;
+  return out;
+}
+
+function bilinear(plane, stride, w, h, u, v, channel) {
+  const u0 = Math.min(Math.floor(u), w - 2), v0 = Math.min(Math.floor(v), h - 2);
+  const fu = u - u0, fv = v - v0;
+  const o = v0 * w + u0;
+  const at = (k) => plane[k * stride + channel];
+  return (at(o) * (1 - fu) + at(o + 1) * fu) * (1 - fv) + (at(o + w) * (1 - fu) + at(o + w + 1) * fu) * fv;
+}
+
+// How well the JPG warped by `warp` lines up with the render: the correlation
+// of their brightness, which a tone curve leaves high, over the pixels that
+// land inside the JPG. A warp that leaves most of the frame outside it doesn't
+// count.
+function alignment(grid, render, jpg, warp) {
+  const p = [0, 0];
+  let sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0, n = 0;
+  for (let i = 0; i < grid.n; i++) {
+    if (!warpedPoint(grid, warp, i, p)) continue;
+    const a = render[grid.at[i]];
+    const b = bilinear(jpg, 1, grid.w, grid.h, p[0], p[1], 0);
+    sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b; n++;
+  }
+  if (n < grid.n * ALIGN_MIN_OVERLAP) return -Infinity;
+  const cov = sab / n - (sa / n) * (sb / n);
+  const va = saa / n - (sa / n) ** 2;
+  const vb = sbb / n - (sb / n) ** 2;
+  return cov / Math.sqrt(va * vb + 1e-12);
+}
+
+const withinReach = (warp, w, h) =>
+  warp.s >= ALIGN_SCALE[0] && warp.s <= ALIGN_SCALE[1] &&
+  warp.k >= ALIGN_RADIAL[0] && warp.k <= ALIGN_RADIAL[1] &&
+  Math.abs(warp.tx) <= w * ALIGN_SHIFT && Math.abs(warp.ty) <= h * ALIGN_SHIFT;
+
+// A camera that corrects its lens in the JPG (a fisheye's barrel, a zoom's
+// pincushion) frames it differently from the RAW render: away from the centre
+// the same place in each shows different things, several pixels apart at the
+// fit's size. Paired as they are, a small dark subject meets the brighter
+// scene around it in the JPG, and the shadows are fitted to that. The JPG is
+// warped onto the render first, by the scale, radial term and shift that line
+// them up best, searched coarse to fine from no warp. Pixels the JPG doesn't
+// reach come back transparent.
+function alignToRender(before, after) {
+  const w = before.width, h = before.height;
+  if (after.width !== w || after.height !== h || w < 2 || h < 2) return after;
+  const grid = radialGrid(w, h, ALIGN_STEP);
+  const render = lumaPlane(before);
+  const jpg = lumaPlane(after);
+  const none = { s: 1, k: 0, tx: 0, ty: 0 };
+  let best = none;
+  let bestScore = alignment(grid, render, jpg, best);
+  for (const [ds, dk, dt] of ALIGN_LEVELS) {
+    for (let move = 0; move < ALIGN_MAX_MOVES; move++) {
+      const from = best;
+      for (let a = -1; a <= 1; a++) {
+        for (let b = -1; b <= 1; b++) {
+          for (let c = -1; c <= 1; c++) {
+            for (let d = -1; d <= 1; d++) {
+              const warp = { s: from.s + a * ds, k: from.k + b * dk, tx: from.tx + c * dt, ty: from.ty + d * dt };
+              if (!withinReach(warp, w, h)) continue;
+              const score = alignment(grid, render, jpg, warp);
+              if (score > bestScore) {
+                bestScore = score;
+                best = warp;
+              }
+            }
+          }
+        }
+      }
+      if (best === from) break;
+    }
+  }
+  if (best === none) return after;
+  const whole = radialGrid(w, h, 1);
+  const data = new Uint8ClampedArray(w * h * 4);
+  const p = [0, 0];
+  for (let i = 0; i < whole.n; i++) {
+    if (!warpedPoint(whole, best, i, p)) continue;
+    const o = whole.at[i] * 4;
+    for (let c = 0; c < 3; c++) data[o + c] = bilinear(after.data, 4, w, h, p[0], p[1], c);
+    data[o + 3] = 255;
+  }
+  return { width: w, height: h, data };
+}
+
+// Fit a 3D LUT mapping `before` (the RAW render, sRGB) -> `after` (the JPG,
+// sRGB), both the same size. Returns the full-strength (intensity-independent)
+// atlas: intensity is applied later by blending toward identity, so the saved
+// fit is reusable at any intensity.
+export function fitAtlas(before, after) {
+  const samples = fitSamples(before, alignToRender(before, after));
+  const gate = toneGateWeights(samples);
+  const local = robustWeights(samples, solveNodes(samples, gate));
+  for (let i = 0; i < samples.n; i++) local[i] *= gate[i];
+  const lut = monotoneNodes(smoothNodes(solveNodes(samples, local)));
+
   const data = new Float32Array(ATLAS_FLOATS);
   for (let b = 0; b < N; b++) {
     for (let g = 0; g < N; g++) {
       for (let r = 0; r < N; r++) {
         const idx = nodeIndex(r, g, b);
-        const x = b * N + r;
-        const o = (g * ATLAS_W + x) * 4;
-        data[o] = sm[idx * 3];
-        data[o + 1] = sm[idx * 3 + 1];
-        data[o + 2] = sm[idx * 3 + 2];
+        const o = (g * ATLAS_W + b * N + r) * 4;
+        data[o] = lut[idx * 3];
+        data[o + 1] = lut[idx * 3 + 1];
+        data[o + 2] = lut[idx * 3 + 2];
         data[o + 3] = 1;
       }
     }
@@ -256,77 +584,6 @@ function atlasAtIntensity(fitted, identity, t) {
     out[i + 3] = 1;
   }
   return out;
-}
-
-// ---------------------------------------------------------------------------
-// Embedded JPG extraction (vendored from core src/modules/library/raw-preview.ts)
-// RAW files are TIFF/CIFF containers embedding one or more JPEGs; walk marker
-// segments so a nested EXIF thumbnail's EOI doesn't truncate the outer preview.
-// ---------------------------------------------------------------------------
-
-function findJpegEnd(buf, start) {
-  const n = buf.length;
-  let p = start + 2;
-  while (p + 1 < n) {
-    if (buf[p] !== 0xff) { p++; continue; }
-    let marker = buf[p + 1];
-    while (marker === 0xff && p + 2 < n) { p++; marker = buf[p + 1]; }
-    if (marker === 0xd9) return p + 2;
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { p += 2; continue; }
-    if (p + 4 > n) return -1;
-    const len = (buf[p + 2] << 8) | buf[p + 3];
-    if (len < 2) return -1;
-    if (marker === 0xda) {
-      let q = p + 2 + len;
-      while (q + 1 < n) {
-        if (buf[q] === 0xff) {
-          const m = buf[q + 1];
-          if (m === 0xd9) return q + 2;
-          if (m === 0x00 || (m >= 0xd0 && m <= 0xd7)) { q += 2; continue; }
-          break;
-        }
-        q++;
-      }
-      if (q + 1 >= n) return -1;
-      p = q;
-      continue;
-    }
-    p += 2 + len;
-  }
-  return -1;
-}
-
-function collectJpegs(buf) {
-  const found = [];
-  const n = buf.length;
-  let i = 0;
-  while (i < n - 2) {
-    if (buf[i] === 0xff && buf[i + 1] === 0xd8 && buf[i + 2] === 0xff) {
-      const end = findJpegEnd(buf, i);
-      if (end === -1) { i += 3; continue; }
-      found.push({ start: i, end });
-      i = end;
-    } else {
-      i++;
-    }
-  }
-  return found.sort((a, b) => b.end - b.start - (a.end - a.start));
-}
-
-async function extractEmbeddedJpeg(file) {
-  const arrayBuffer = await file.arrayBuffer();
-  const candidates = collectJpegs(new Uint8Array(arrayBuffer));
-  for (const { start, end } of candidates) {
-    const blob = new Blob([arrayBuffer.slice(start, end)], { type: "image/jpeg" });
-    try {
-      const bitmap = await createImageBitmap(blob);
-      bitmap.close();
-      return blob;
-    } catch {
-      /* not a decodable baseline JPEG — try the next candidate */
-    }
-  }
-  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -394,27 +651,14 @@ function atlasFromBytes(u8) {
 
 let cleanup = null;
 
-const NOTICE_SLOT_ID = EXT_ID + ".notice";
-const NOTICE_NO_FILE = "JPG Tone Match can't read this photo's original file, so it has nothing to match.";
-const NOTICE_NO_JPG = "This photo has no embedded camera JPG, so JPG Tone Match has nothing to match.";
-const NOTICE_FAILED = "JPG Tone Match couldn't match this photo.";
-
-const noticeWrap = {
-  position: "absolute", left: 0, right: 0, bottom: "12px",
-  display: "flex", justifyContent: "center", pointerEvents: "none",
-};
-const noticePill = {
-  margin: 0, padding: "6px 12px", borderRadius: "6px", fontSize: "12px",
-  background: "var(--color-surface-2)", color: "var(--color-text-secondary)",
-  border: "1px solid var(--color-border)",
-};
+const NOTICE_NO_FILE = "This photo's original file can't be read, so there is nothing to match.";
+const NOTICE_NO_JPG = "No camera JPG could be read from this photo, so there is nothing to match.";
+const NOTICE_FAILED = "This photo couldn't be matched.";
 
 export function activate(api) {
   const dev = api.stores.useDevelopStore;
   const cat = api.stores.useCatalogStore;
   const pipe = api.stores.usePipelineStore;
-  const React = api.react;
-  const h = React.createElement;
 
   const IDENTITY = identityAtlas();
   let texVersion = 1;
@@ -439,13 +683,26 @@ export function activate(api) {
     order: 100,
     fields: [
       {
-        key: "intensity", label: "Match intensity (%)", type: "number",
+        key: "intensity", label: "Match intensity", type: "number",
         default: 100, min: 0, max: 100, step: 1,
-        hint: "How strongly to apply the camera-JPG match. Turn it on for a photo by choosing \"JPG Tone Match\" from the display transform menu in Develop's bottom bar, or make it the default under Preferences ▸ Rendering.",
+        hint: "How much of the camera JPG's look is applied, in percent: 0 leaves the RAW render as it is, 100 applies the full match.",
       },
       {
         key: "ignoreCache", label: "Always recompute", type: "boolean", default: false,
         hint: "Re-fit the LUT from the embedded JPG every time a photo opens, instead of reusing the saved fit.",
+      },
+      {
+        key: "noticeFor", label: "Nothing-to-match notice", type: "select", default: "picked",
+        hint: "Which photos say so, once a session, when they have no camera JPG to match.",
+        options: [
+          { value: "picked", label: "Photos that pick it" },
+          { value: "all", label: "Photos that pick it or follow the default" },
+          { value: "off", label: "None" },
+        ],
+      },
+      {
+        key: "noticeStays", label: "Keep the notice up", type: "boolean", default: false,
+        hint: "Keep the nothing-to-match notice up until you dismiss it, instead of letting it go by itself.",
       },
     ],
   });
@@ -465,14 +722,39 @@ export function activate(api) {
   const ignoreCache = () => api.settings.get("ignoreCache", false) === true;
 
   // A photo's match, as a frame of it asks for it (the variant is its id).
+  // Safelight asks as the transform is picked, inside the store change and
+  // ahead of this extension's own listener, before the fit has begun: the
+  // first wait lets that listener run, and a fit begun meanwhile is waited for.
+  // Safelight stops waiting for a texture after 30 s and warns, so a frame
+  // waits on a slow fit (its capture queued behind program builds) only so
+  // long, draws without the match, and is asked again once the fit lands.
   async function provide(photoId) {
-    await pending.get(photoId);
-    let fit = fits.get(photoId);
-    if (!fit) {
-      const saved = await api.develop.getPhotoData(LUT_DATA_KEY, photoId);
-      if (!saved || saved.byteLength !== ATLAS_BYTES) return null;
-      fit = atlasFromBytes(saved);
-      fits.set(photoId, fit);
+    let late = false;
+    let timer;
+    const deadline = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        late = true;
+        resolve();
+      }, PROVIDE_WAIT_MS);
+    });
+    let fit;
+    try {
+      for (;;) {
+        const waiting = pending.get(photoId);
+        await Promise.race([waiting, deadline]);
+        if (late) return null;
+        if (pending.has(photoId) && pending.get(photoId) !== waiting) continue;
+        fit = fits.get(photoId);
+        if (fit) break;
+        const saved = await api.develop.getPhotoData(LUT_DATA_KEY, photoId);
+        if (pending.has(photoId)) continue;
+        if (!saved || saved.byteLength !== ATLAS_BYTES) return null;
+        fit = atlasFromBytes(saved);
+        fits.set(photoId, fit);
+        break;
+      }
+    } finally {
+      clearTimeout(timer);
     }
     return {
       data: atlasAtIntensity(fit, IDENTITY, intensity()),
@@ -491,24 +773,60 @@ export function activate(api) {
   api.registerProcessingStage(STAGE);
   api.setStageTextureProvider(STAGE_ID, "uMatchLut", provide);
 
-  // Why the selected match shows nothing, drawn over the canvas while the photo
-  // it's about stays open.
-  let notice = null; // { photoId, text }
-  const noticeSubs = new Set();
-  function setNotice(next) {
-    notice = next;
-    noticeSubs.forEach((f) => f());
+  // captureFrame draws whatever source Develop holds, and while a photo opens
+  // that is still the last photo's. Develop's sourceSize goes back to nothing
+  // as a photo opens and is set again by the first frame of its own source, so
+  // only a size set while a photo is open says Develop holds that photo.
+  let sourceSize = dev.getState().sourceSize;
+  let drawnPhoto = sourceSize.width > 0 ? dev.getState().photoId : null;
+  const sourceWaits = new Set();
+  function followSource() {
+    const st = dev.getState();
+    if (st.sourceSize === sourceSize) return;
+    sourceSize = st.sourceSize;
+    drawnPhoto = sourceSize.width > 0 ? st.photoId : null;
   }
-  function Notice() {
-    const [, force] = React.useReducer((x) => x + 1, 0);
-    React.useEffect(() => { noticeSubs.add(force); return () => { noticeSubs.delete(force); }; }, []);
-    if (!notice || notice.photoId !== dev.getState().photoId) return null;
-    return h("div", { style: noticeWrap }, h("p", { style: noticePill, role: "status" }, notice.text));
+  function wakeSourceWaits() {
+    for (const check of [...sourceWaits]) check();
   }
-  api.registerSlot({ id: NOTICE_SLOT_ID, slot: "develop-canvas-overlay", component: Notice, order: 900 });
+  /** Settles once Develop has drawn a frame of the photo's own source, or the fit went stale. */
+  function sourceDrawn(photoId, stale) {
+    return new Promise((resolve) => {
+      const check = () => {
+        if (drawnPhoto !== photoId && !stale()) return;
+        sourceWaits.delete(check);
+        resolve();
+      };
+      sourceWaits.add(check);
+      check();
+    });
+  }
+
+  // Why the selected match shows nothing, up while the photo it's about stays
+  // open with the match picked.
+  let notice = null;
+  function setNotice(message, tone = "warning") {
+    if (notice) notice.close();
+    notice = message ? api.ui.notify({ message, tone }) : null;
+  }
+
+  // A photo with nothing to match is told so once a session. A photo that
+  // only follows the Preferences default didn't ask for the match, so by
+  // default it isn't told at all.
+  const told = new Set();
+  const nothingToMatch = new Map(); // photoId -> why, for a later pick of the match
+  function tellNothingToMatch(photoId, message) {
+    nothingToMatch.set(photoId, message);
+    const scope = api.settings.get("noticeFor", "picked");
+    if (scope === "off" || told.has(photoId)) return;
+    if (scope !== "all" && dev.getState().params.displayTransform !== PIPE_ID) return;
+    told.add(photoId);
+    setNotice(message, api.settings.get("noticeStays", false) === true ? "warning" : "info");
+  }
 
   async function ensureLut(photoId) {
     const token = ++generation;
+    wakeSourceWaits();
     if (notice) setNotice(null);
     if (!isActive() || !photoId) return;
     // A newer request, or another photo opening, makes this fit stale: its LUT
@@ -536,24 +854,20 @@ export function activate(api) {
       fitting.add(photoId);
 
       const photo = cat.getState().photos.find((p) => p.id === photoId);
-      if (!photo || !photo.fileHandle) { setNotice({ photoId, text: NOTICE_NO_FILE }); return; }
-      const file = await photo.fileHandle.getFile();
+      if (!photo || !photo.fileHandle) { tellNothingToMatch(photoId, NOTICE_NO_FILE); return; }
+      const blob = await api.catalog.embeddedPreview(photoId);
       if (stale()) return;
-
-      const blob = await extractEmbeddedJpeg(file);
-      if (stale()) return;
-      if (!blob) {
-        console.warn("[JPG Tone Match] no embedded JPG in", photo.relPath || photoId);
-        setNotice({ photoId, text: NOTICE_NO_JPG });
-        return;
-      }
+      if (!blob) { tellNothingToMatch(photoId, NOTICE_NO_JPG); return; }
 
       const jpeg = await createImageBitmap(blob, { imageOrientation: "none" });
       if (stale()) { jpeg.close(); return; }
 
       // "before" = the live RAW render, in display-encoded sRGB — the same space
       // as the JPG — drawn with a match of no photo (FIT_VARIANT), so the fit
-      // never sees an older one and never waits on itself.
+      // never sees an older one and never waits on itself, and only once Develop
+      // holds this photo's source.
+      await sourceDrawn(photoId, stale);
+      if (stale()) { jpeg.close(); return; }
       const capture = await api.develop.captureFrame(dev.getState().params, {
         paramBag: { [`${STAGE_ID}.uMatchLut`]: FIT_VARIANT },
       });
@@ -579,7 +893,7 @@ export function activate(api) {
       api.develop.putPhotoData(LUT_DATA_KEY, new Uint8Array(fit.buffer.slice(0)));
     } catch (err) {
       console.warn("[JPG Tone Match] fit failed:", err);
-      if (!stale()) setNotice({ photoId, text: NOTICE_FAILED });
+      if (!stale()) setNotice(NOTICE_FAILED);
     } finally {
       if (fitting.delete(photoId)) refresh(photoId);
       if (pending.get(photoId) === ready) pending.delete(photoId);
@@ -597,30 +911,41 @@ export function activate(api) {
 
   // The stage follows the open photo: switching photos, changing this photo's
   // pick, or changing the default can each turn the match on or off.
+  const pickOf = () => dev.getState().params.displayTransform ?? null;
   let lastPhoto = dev.getState().photoId;
   let lastEffective = effectiveId();
+  let lastPick = pickOf();
   const reconcile = () => {
     const photoId = dev.getState().photoId;
     const eff = effectiveId();
-    // Any change cancels a fit in flight, whether or not the match stays on:
-    // it was fitting the photo and transform that were open when it began.
-    if (eff !== lastEffective || photoId !== lastPhoto) {
-      generation++;
-      if (notice) setNotice(null);
-    }
-    if (eff !== lastEffective) {
-      lastEffective = eff;
-      lastPhoto = photoId;
-      sync();
+    const pick = pickOf();
+    const picked = pick !== lastPick;
+    lastPick = pick;
+    if (eff === lastEffective && photoId === lastPhoto) {
+      // Picking the match a photo already follows as the default draws nothing
+      // new, but the photo has now asked for it.
+      if (picked && pick === PIPE_ID && nothingToMatch.has(photoId)) {
+        tellNothingToMatch(photoId, nothingToMatch.get(photoId));
+      }
       return;
     }
-    if (photoId !== lastPhoto) {
-      lastPhoto = photoId;
-      if (isActive()) void ensureLut(photoId);
-    }
+    // Any other change cancels a fit in flight, whether or not the match stays
+    // on: it was fitting the photo and transform that were open when it began.
+    generation++;
+    if (notice) setNotice(null);
+    lastEffective = eff;
+    lastPhoto = photoId;
+    sync();
   };
-  const unsubDev = dev.subscribe(reconcile);
-  const unsubPipe = pipe.subscribe(reconcile);
+  const unsubDev = dev.subscribe(() => {
+    followSource();
+    reconcile();
+    wakeSourceWaits();
+  });
+  const unsubPipe = pipe.subscribe(() => {
+    reconcile();
+    wakeSourceWaits();
+  });
 
   const unsubSettings = api.settings.onChange((key, value) => {
     // Every photo's match is drawn at the intensity: all are made again.
@@ -631,10 +956,12 @@ export function activate(api) {
   cleanup = () => {
     unsubDev();
     unsubPipe();
+    generation++;
+    wakeSourceWaits();
     if (unsubSettings) unsubSettings();
     api.setStageTextureProvider(STAGE_ID, "uMatchLut", null);
     api.unregisterProcessingStage(STAGE_ID);
-    if (api.unregisterSlot) api.unregisterSlot(NOTICE_SLOT_ID);
+    setNotice(null);
   };
 }
 

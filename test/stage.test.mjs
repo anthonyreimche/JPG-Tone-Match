@@ -28,7 +28,10 @@ test("draws each photo's own match: its LUT is a per-photo texture", () => {
   assert.equal(STAGE.textures[0].perPhoto, true);
 });
 
-test("needs Safelight 3.2.7, the first to draw a stage only with its transform", () => {
+// 3.2.7 first draws a stage only with its transform; 3.2.8 brings the camera JPG
+// core finds in a RAW (api.catalog.embeddedPreview) and the notice bar
+// (api.ui.notify).
+test("needs Safelight 3.2.8", () => {
   const manifest = JSON.parse(readFileSync(new URL("../safelight.json", import.meta.url), "utf8"));
-  assert.equal(manifest.minAppVersion, "3.2.7");
+  assert.equal(manifest.minAppVersion, "3.2.8");
 });
