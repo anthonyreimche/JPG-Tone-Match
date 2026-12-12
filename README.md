@@ -114,6 +114,13 @@ It needs Safelight 3.2.8.
 - Mirrored EXIF orientations (2/4/5/7) are approximated as unmirrored, matching
   Safelight core.
 
+## Languages
+
+From 1.4.0, on Safelight 3.2.11 or newer, the Display transform's name,
+Preferences ▸ JPG Tone Match and the nothing-to-match notices follow Safelight's
+language: English, French, German, Simplified Chinese and Traditional Chinese.
+The translations are in `locales/`, keyed by the English text.
+
 ## Install
 
 No-build, single-file extension. Install from the in-app Extensions store (tag the

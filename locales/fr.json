@@ -1,0 +1,18 @@
+{
+  "JPG Tone Match": "Correspondance tonale JPG",
+  "Match the decoded RAW to the camera's embedded JPG preview (per-photo auto LUT).": "Fait correspondre le RAW décodé à l'aperçu JPG intégré par l'appareil photo (LUT automatique par photo).",
+  "Match intensity": "Intensité de la correspondance",
+  "How much of the camera JPG's look is applied, in percent: 0 leaves the RAW render as it is, 100 applies the full match.": "La part du rendu du JPG de l'appareil photo qui est appliquée, en pourcentage : 0 laisse le rendu RAW tel quel, 100 applique la correspondance complète.",
+  "Always recompute": "Toujours recalculer",
+  "Re-fit the LUT from the embedded JPG every time a photo opens, instead of reusing the saved fit.": "Recalcule la LUT à partir du JPG intégré à chaque ouverture d'une photo, au lieu de réutiliser l'ajustement enregistré.",
+  "Nothing-to-match notice": "Avis « rien à faire correspondre »",
+  "Which photos say so, once a session, when they have no camera JPG to match.": "Les photos qui le signalent, une fois par session, lorsqu'elles n'ont pas de JPG d'appareil photo à faire correspondre.",
+  "Photos that pick it": "Photos qui la choisissent",
+  "Photos that pick it or follow the default": "Photos qui la choisissent ou suivent la valeur par défaut",
+  "None": "Aucune",
+  "Keep the notice up": "Garder l'avis affiché",
+  "Keep the nothing-to-match notice up until you dismiss it, instead of letting it go by itself.": "Garde l'avis « rien à faire correspondre » affiché jusqu'à ce que vous le fermiez, au lieu de le laisser disparaître de lui-même.",
+  "This photo's original file can't be read, so there is nothing to match.": "Le fichier original de cette photo est illisible : il n'y a rien à faire correspondre.",
+  "No camera JPG could be read from this photo, so there is nothing to match.": "Aucun JPG d'appareil photo n'a pu être lu dans cette photo : il n'y a rien à faire correspondre.",
+  "This photo couldn't be matched.": "Cette photo n'a pas pu être mise en correspondance."
+}

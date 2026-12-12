@@ -94,6 +94,8 @@ function setup({
       onChange: () => () => {},
     },
     ui: { notify },
+    // English, as Safelight answers a key no locale file has.
+    i18n: { t: (key) => key },
     catalog: { embeddedPreview },
     registerPipeline() {},
     registerSettings,

@@ -1,13 +1,16 @@
 {
   "id": "com.anthonyreimche.jpg-tone-match",
   "name": "JPG Tone Match",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Auto-matches the decoded RAW to your camera's embedded JPG preview by fitting a per-photo 3D colour LUT, applied as a display-referred GPU look stage.",
   "author": "Anthony Reimche",
   "main": "index.js",
-  "minAppVersion": "3.2.8",
+  "minAppVersion": "3.2.11",
   "categories": ["Looks"],
   "keywords": ["color", "lut", "camera-match", "tone", "raw", "jpeg"],
   "license": "GPL-3.0",
-  "repository": "https://github.com/anthonyreimche/JPG-Tone-Match"
+  "repository": "https://github.com/anthonyreimche/JPG-Tone-Match",
+  "languages": {
+    "available": ["fr", "de", "zh-Hans", "zh-Hant"]
+  }
 }

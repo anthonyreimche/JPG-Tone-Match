@@ -803,11 +803,11 @@ export function activate(api) {
   }
 
   // Why the selected match shows nothing, up while the photo it's about stays
-  // open with the match picked.
+  // open with the match picked. `message` is the English, translated as shown.
   let notice = null;
   function setNotice(message, tone = "warning") {
     if (notice) notice.close();
-    notice = message ? api.ui.notify({ message, tone }) : null;
+    notice = message ? api.ui.notify({ message: api.i18n.t(message), tone }) : null;
   }
 
   // A photo with nothing to match is told so once a session. A photo that

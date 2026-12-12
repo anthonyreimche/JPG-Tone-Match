@@ -1,0 +1,18 @@
+{
+  "JPG Tone Match": "JPG-Tonabgleich",
+  "Match the decoded RAW to the camera's embedded JPG preview (per-photo auto LUT).": "Gleicht das dekodierte RAW an die eingebettete JPG-Vorschau der Kamera an (automatische LUT pro Foto).",
+  "Match intensity": "Abgleichstärke",
+  "How much of the camera JPG's look is applied, in percent: 0 leaves the RAW render as it is, 100 applies the full match.": "Wie viel vom Look des Kamera-JPGs angewendet wird, in Prozent: 0 lässt das RAW-Rendering unverändert, 100 wendet den vollen Abgleich an.",
+  "Always recompute": "Immer neu berechnen",
+  "Re-fit the LUT from the embedded JPG every time a photo opens, instead of reusing the saved fit.": "Passt die LUT bei jedem Öffnen eines Fotos neu an das eingebettete JPG an, statt die gespeicherte Anpassung wiederzuverwenden.",
+  "Nothing-to-match notice": "Hinweis „Nichts abzugleichen“",
+  "Which photos say so, once a session, when they have no camera JPG to match.": "Welche Fotos es einmal pro Sitzung melden, wenn sie kein Kamera-JPG zum Abgleichen haben.",
+  "Photos that pick it": "Fotos, die ihn auswählen",
+  "Photos that pick it or follow the default": "Fotos, die ihn auswählen oder dem Standard folgen",
+  "None": "Keine",
+  "Keep the notice up": "Hinweis eingeblendet lassen",
+  "Keep the nothing-to-match notice up until you dismiss it, instead of letting it go by itself.": "Lässt den Hinweis „Nichts abzugleichen“ eingeblendet, bis Sie ihn schließen, statt ihn von selbst verschwinden zu lassen.",
+  "This photo's original file can't be read, so there is nothing to match.": "Die Originaldatei dieses Fotos kann nicht gelesen werden, daher gibt es nichts abzugleichen.",
+  "No camera JPG could be read from this photo, so there is nothing to match.": "Aus diesem Foto konnte kein Kamera-JPG gelesen werden, daher gibt es nichts abzugleichen.",
+  "This photo couldn't be matched.": "Dieses Foto konnte nicht abgeglichen werden."
+}

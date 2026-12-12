@@ -1,0 +1,18 @@
+{
+  "JPG Tone Match": "JPG 色调匹配",
+  "Match the decoded RAW to the camera's embedded JPG preview (per-photo auto LUT).": "将解码后的 RAW 与相机内嵌的 JPG 预览匹配（每张照片自动生成 LUT）。",
+  "Match intensity": "匹配强度",
+  "How much of the camera JPG's look is applied, in percent: 0 leaves the RAW render as it is, 100 applies the full match.": "应用多少相机 JPG 的观感，以百分比表示：0 保持 RAW 渲染不变，100 应用完整匹配。",
+  "Always recompute": "始终重新计算",
+  "Re-fit the LUT from the embedded JPG every time a photo opens, instead of reusing the saved fit.": "每次打开照片时都根据内嵌的 JPG 重新拟合 LUT，而不是重复使用已保存的拟合结果。",
+  "Nothing-to-match notice": "“无可匹配”通知",
+  "Which photos say so, once a session, when they have no camera JPG to match.": "哪些照片在没有可匹配的相机 JPG 时提示，每个会话一次。",
+  "Photos that pick it": "选用它的照片",
+  "Photos that pick it or follow the default": "选用它或沿用默认设置的照片",
+  "None": "无",
+  "Keep the notice up": "保持通知显示",
+  "Keep the nothing-to-match notice up until you dismiss it, instead of letting it go by itself.": "保持“无可匹配”通知显示，直到你关闭它，而不是让它自动消失。",
+  "This photo's original file can't be read, so there is nothing to match.": "无法读取此照片的原始文件，因此没有可匹配的内容。",
+  "No camera JPG could be read from this photo, so there is nothing to match.": "无法从此照片读取相机 JPG，因此没有可匹配的内容。",
+  "This photo couldn't be matched.": "无法匹配此照片。"
+}
